@@ -1133,6 +1133,15 @@ class MCPHTTPHandler(BaseHTTPRequestHandler):
 
         action = tool_action_map[tool_name]
         tab_id = arguments.pop('tab_id', None)
+        # Tolerate common misspellings of the parameter ('tabId': '7' observed in
+        # the wild): an unknown key would otherwise be silently dropped and the
+        # command would fall back to focus-dependent routing.
+        for alias in ('tabId', 'tabID', 'tab'):
+            alias_val = arguments.pop(alias, None)
+            if tab_id is None:
+                tab_id = alias_val
+        if isinstance(tab_id, str):
+            tab_id = int(tab_id) if tab_id.strip().isdigit() else None
 
         # Password guard: typing into <input type="password"> is refused by the
         # browser side unless the safety config explicitly allows it. The flag
