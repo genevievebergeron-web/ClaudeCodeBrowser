@@ -27,6 +27,11 @@ server_process = None
 
 _TOKEN_FILE = Path.home() / '.claudecodebrowser' / 'api_token'
 
+# Stable per-session identifier. The HTTP server pins each session to a browser
+# tab, so parallel Claude sessions each keep driving their own dedicated window
+# regardless of which Firefox window currently has OS focus.
+SESSION_ID = f"{os.getpid()}-{int(time.time())}"
+
 
 def _api_headers(extra: Optional[dict] = None) -> dict:
     """Return HTTP headers including the API token if available."""
@@ -106,7 +111,7 @@ def call_tool(name, arguments):
         req = urllib.request.Request(
             f'{HTTP_URL}/mcp/call',
             data=data,
-            headers=_api_headers()
+            headers=_api_headers({'X-Session-Id': SESSION_ID})
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode('utf-8'))

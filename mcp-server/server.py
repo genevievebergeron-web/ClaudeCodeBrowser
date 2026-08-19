@@ -81,6 +81,27 @@ from safety import get_safety_guard
 # API token for localhost HTTP authentication
 _TOKEN_FILE = Path.home() / '.claudecodebrowser' / 'api_token'
 
+# --- Multi-session support ---------------------------------------------------
+# Each Claude session's stdio_wrapper sends a stable X-Session-Id header. The
+# server pins every session to a concrete tab, so commands never depend on
+# which Firefox window happens to have OS focus — parallel sessions can each
+# drive their own dedicated window. Bindings live in this process's memory.
+SESSION_BINDINGS: Dict[str, int] = {}
+SESSION_BINDINGS_LOCK = threading.Lock()
+
+# Actions that operate on one tab and fall back to "the active tab of the
+# focused window" when no tab_id is given — exactly the fallback that breaks
+# under parallel sessions, so these are the ones pinned per session.
+TAB_TARGETED_ACTIONS = {
+    'screenshot', 'click', 'type', 'scroll', 'navigate', 'getPageInfo',
+    'getElements', 'waitForElement', 'highlight', 'executeScript',
+    'getValue', 'setValue', 'selectOption', 'hover', 'refresh', 'hardRefresh',
+    'waitForChange', 'waitForNetworkIdle', 'observeElement', 'stopObserving',
+    'scrollAndCapture', 'clickAndWait', 'startLogging', 'stopLogging',
+    'getConsoleLogs', 'getNetworkLogs', 'clearLogs', 'evalChain', 'waitAndAct',
+    'injectObserver', 'getTabInfo', 'focusTab', 'closeTab',
+}
+
 
 def _load_or_create_api_token() -> str:
     """Load existing API token or generate a new one on first run."""
@@ -976,11 +997,13 @@ class MCPHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == '/mcp/call':
-            # Call an MCP tool
+            # Call an MCP tool. The session id (sent by each stdio_wrapper)
+            # keys the per-session tab pinning; absent for legacy callers.
             tool_name = data.get('name')
             arguments = data.get('arguments', {})
+            session_id = self.headers.get('X-Session-Id')
 
-            result = self.execute_tool(tool_name, arguments)
+            result = self.execute_tool(tool_name, arguments, session_id)
             self.send_json_response(result)
 
         elif parsed.path == '/browser/command':
@@ -1006,7 +1029,8 @@ class MCPHTTPHandler(BaseHTTPRequestHandler):
         else:
             self.send_json_response({'error': 'Not found'}, 404)
 
-    def execute_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def execute_tool(self, tool_name: str, arguments: Dict[str, Any],
+                     session_id: Optional[str] = None) -> Dict[str, Any]:
         """Execute an MCP tool by sending command to browser via native host."""
         _SENSITIVE = {'text', 'script', 'value', 'password'}
         log_args = {k: ('***' if k in _SENSITIVE else v) for k, v in arguments.items()}
@@ -1118,7 +1142,75 @@ class MCPHTTPHandler(BaseHTTPRequestHandler):
             arguments['allow_password'] = bool(
                 get_safety_guard().config.get('allow_password_typing', False))
 
-        return self._dispatch_action(action, tab_id, arguments)
+        injected = False
+        if session_id and action in TAB_TARGETED_ACTIONS:
+            if tab_id is None:
+                tab_id = self._session_tab(session_id)
+                injected = tab_id is not None
+            elif action != 'closeTab':
+                # Explicit target: the session follows this tab from now on.
+                with SESSION_BINDINGS_LOCK:
+                    SESSION_BINDINGS[session_id] = tab_id
+
+        result = self._dispatch_action(action, tab_id, arguments)
+
+        # The pinned tab may have been closed since we bound it: drop the
+        # binding, re-pin to the currently active tab, and retry once.
+        if injected and not result.get('success') and self._is_missing_tab_error(result.get('error')):
+            logger.info(f"Session {session_id}: pinned tab {tab_id} is gone, re-pinning")
+            with SESSION_BINDINGS_LOCK:
+                SESSION_BINDINGS.pop(session_id, None)
+            tab_id = self._session_tab(session_id)
+            result = self._dispatch_action(action, tab_id, arguments)
+
+        # Maintain the binding across tab lifecycle events.
+        if session_id and result.get('success'):
+            if action == 'createTab':
+                new_id = (result.get('tab') or {}).get('id')
+                if new_id is not None:
+                    with SESSION_BINDINGS_LOCK:
+                        SESSION_BINDINGS[session_id] = new_id
+            elif action == 'closeTab':
+                with SESSION_BINDINGS_LOCK:
+                    if SESSION_BINDINGS.get(session_id) == tab_id:
+                        SESSION_BINDINGS.pop(session_id, None)
+
+        return result
+
+    def _session_tab(self, session_id: str) -> Optional[int]:
+        """Return the session's pinned tab id, resolving and pinning on first use.
+
+        First use resolves deterministically via getTabs (active tab of the
+        focused window at that moment); afterwards the pin only moves when the
+        session itself targets another tab explicitly.
+        """
+        with SESSION_BINDINGS_LOCK:
+            tab_id = SESSION_BINDINGS.get(session_id)
+        if tab_id is not None:
+            return tab_id
+
+        tabs_result = self._dispatch_action('getTabs', None, {})
+        if not tabs_result.get('success'):
+            return None
+        tabs = tabs_result.get('tabs') or []
+        candidates = ([t for t in tabs if t.get('active') and t.get('windowFocused')]
+                      or [t for t in tabs if t.get('active')])
+        if not candidates:
+            return None
+        tab_id = candidates[0].get('id')
+        if tab_id is not None:
+            with SESSION_BINDINGS_LOCK:
+                SESSION_BINDINGS[session_id] = tab_id
+            logger.info(f"Session {session_id} pinned to tab {tab_id}")
+        return tab_id
+
+    @staticmethod
+    def _is_missing_tab_error(error: Any) -> bool:
+        if not error:
+            return False
+        e = str(error).lower()
+        return ('invalid tab' in e or 'no tab with id' in e
+                or ('tab' in e and 'not found' in e))
 
     def _dispatch_action(self, action: str, tab_id: Optional[int],
                          arguments: Dict[str, Any]) -> Dict[str, Any]:
